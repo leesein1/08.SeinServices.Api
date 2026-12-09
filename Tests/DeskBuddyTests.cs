@@ -54,6 +54,33 @@ public sealed class DeskBuddyTests
         Assert.Equal(0, app.Calls);
     }
 
+    [Fact]
+    public async Task Speech_EscapesKoreanSsmlAndReturnsPcm()
+    {
+        using var app = new TestApi();
+        using var client = app.CreateDeviceClient();
+        using var response = await client.PostAsJsonAsync("/api/deskbuddy/speech", new { message = "안녕 <친구> & 카피바라" });
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("application/octet-stream", response.Content.Headers.ContentType?.MediaType);
+        Assert.Equal(new byte[] { 1, 0, 2, 0 }, await response.Content.ReadAsByteArrayAsync());
+        Assert.Equal(1, app.SpeechCalls);
+        Assert.Contains("ko-KR-SunHiNeural", app.SpeechBody);
+        Assert.Contains("안녕 &lt;친구&gt; &amp; 카피바라", app.SpeechBody);
+        Assert.Equal(0, app.Calls);
+    }
+
+    [Fact]
+    public async Task Speech_RequiresDeviceKeyAndReturnsUnavailableWithoutAzureKey()
+    {
+        using var app = new TestApi("DeskBuddy:AzureSpeechKey");
+        using var unauthorized = app.CreateClient();
+        using var device = app.CreateDeviceClient();
+        var request = new { message = "안녕" };
+        Assert.Equal(HttpStatusCode.Unauthorized, (await unauthorized.PostAsJsonAsync("/api/deskbuddy/speech", request)).StatusCode);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, (await device.PostAsJsonAsync("/api/deskbuddy/speech", request)).StatusCode);
+        Assert.Equal(0, app.SpeechCalls);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("   ")]
@@ -97,7 +124,8 @@ public sealed class DeskBuddyTests
         using var client = app.CreateClient();
         var json = await client.GetStringAsync("/swagger/deskbuddy/swagger.json");
         using var document = JsonDocument.Parse(json);
-        Assert.Equal(2, document.RootElement.GetProperty("paths").EnumerateObject().Count());
+        Assert.Equal(3, document.RootElement.GetProperty("paths").EnumerateObject().Count());
+        Assert.True(document.RootElement.GetProperty("paths").TryGetProperty("/api/deskbuddy/speech", out _));
         var operation = document.RootElement.GetProperty("paths").GetProperty("/api/deskbuddy/chat").GetProperty("post");
         Assert.Contains(operation.GetProperty("parameters").EnumerateArray(), p => p.GetProperty("name").GetString() == "X-Device-Key");
         var socketOperation = document.RootElement.GetProperty("paths").GetProperty("/api/deskbuddy/device/ws").GetProperty("get");
@@ -425,6 +453,8 @@ public sealed class DeskBuddyTests
         public Queue<string> ProviderBodies { get; } = new();
         public List<string> CallOrder { get; } = [];
         public int SearchCalls { get; private set; }
+        public int SpeechCalls { get; private set; }
+        public string? SpeechBody { get; private set; }
         public string? SearchBody { get; private set; }
         public HttpStatusCode SearchStatus { get; set; } = HttpStatusCode.OK;
         public string SearchResponse { get; set; } = """{"results":[{"title":"날씨 자료","url":"https://weather.example.com","content":"인천의 날짜별 날씨 자료"}]}""";
@@ -444,6 +474,8 @@ public sealed class DeskBuddyTests
                 ["Gemini:ApiKey"] = missingSetting == "Gemini:ApiKey" ? "" : "test-gemini-key",
                 ["Tavily:ApiKey"] = missingSetting == "Tavily:ApiKey" ? "" : "test-tavily-key",
                 ["DeskBuddy:DeviceApiKey"] = missingSetting == "DeskBuddy:DeviceApiKey" ? "" : "test-device-key",
+                ["DeskBuddy:AzureSpeechKey"] = missingSetting == "DeskBuddy:AzureSpeechKey" ? "" : "test-speech-key",
+                ["DeskBuddy:AzureSpeechRegion"] = "koreacentral",
                 ["DeskBuddy:CharacterName"] = "테스트친구",
                 ["Schedulers:EnableInProcess"] = "false",
                 ["FaultMon:EnableSignalRScheduler"] = "false"
@@ -453,6 +485,7 @@ public sealed class DeskBuddyTests
                 services.AddSingleton<TimeProvider>(Clock);
                 services.AddHttpClient<GeminiClient>().ConfigurePrimaryHttpMessageHandler(() => new FakeHandler(this));
                 services.AddHttpClient<TavilyClient>().ConfigurePrimaryHttpMessageHandler(() => new FakeSearchHandler(this));
+                services.AddHttpClient("deskbuddy-speech").ConfigurePrimaryHttpMessageHandler(() => new FakeSpeechHandler(this));
             });
         }
 
@@ -482,6 +515,20 @@ public sealed class DeskBuddyTests
                 Assert.Equal("test-tavily-key", request.Headers.Authorization?.Parameter);
                 app.SearchBody = await request.Content!.ReadAsStringAsync(cancellationToken);
                 return new HttpResponseMessage(app.SearchStatus) { Content = new StringContent(app.SearchResponse, Encoding.UTF8, "application/json") };
+            }
+        }
+
+        private sealed class FakeSpeechHandler(TestApi app) : HttpMessageHandler
+        {
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                app.SpeechCalls++;
+                Assert.Equal("https://koreacentral.tts.speech.microsoft.com/cognitiveservices/v1", request.RequestUri!.AbsoluteUri);
+                Assert.Equal("test-speech-key", request.Headers.GetValues("Ocp-Apim-Subscription-Key").Single());
+                Assert.Equal("raw-16khz-16bit-mono-pcm", request.Headers.GetValues("X-Microsoft-OutputFormat").Single());
+                Assert.Equal("application/ssml+xml", request.Content!.Headers.ContentType?.MediaType);
+                app.SpeechBody = await request.Content.ReadAsStringAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent([1, 0, 2, 0]) };
             }
         }
     }

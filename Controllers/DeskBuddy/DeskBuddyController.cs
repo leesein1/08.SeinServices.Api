@@ -12,7 +12,7 @@ namespace SeinServices.Api.Controllers.DeskBuddy;
 
 [ApiController]
 [Route("api/deskbuddy")]
-public sealed class DeskBuddyController(DeskBuddyService service, IOptions<DeskBuddyOptions> options,
+public sealed partial class DeskBuddyController(DeskBuddyService service, IOptions<DeskBuddyOptions> options,
     DeskBuddyDeviceConnections devices) : BaseController
 {
     [HttpPost("chat")]
@@ -32,14 +32,8 @@ public sealed class DeskBuddyController(DeskBuddyService service, IOptions<DeskB
         [FromHeader(Name = "X-Device-Key")] string? deviceKey,
         CancellationToken cancellationToken)
     {
-        var configuredKey = options.Value.DeviceApiKey;
-        if (string.IsNullOrWhiteSpace(configuredKey))
-            return StatusCode(503, CreateErrorResponse("DESKBUDDY_NOT_CONFIGURED", "서버에 DeskBuddy 장치 접속 키를 설정해주세요."));
-
-        if (string.IsNullOrEmpty(deviceKey) || !CryptographicOperations.FixedTimeEquals(
-                SHA256.HashData(Encoding.UTF8.GetBytes(configuredKey)),
-                SHA256.HashData(Encoding.UTF8.GetBytes(deviceKey))))
-            return Unauthorized(CreateErrorResponse("DESKBUDDY_UNAUTHORIZED", "장치 접속 키가 올바르지 않습니다."));
+        if (CheckDeviceKey(deviceKey) is { } failure)
+            return failure;
 
         try
         {
@@ -61,16 +55,23 @@ public sealed class DeskBuddyController(DeskBuddyService service, IOptions<DeskB
     public async Task<IActionResult> DeviceSocket([FromHeader(Name = "X-Device-Key")] string? deviceKey,
         CancellationToken cancellationToken)
     {
-        var configuredKey = options.Value.DeviceApiKey;
-        if (string.IsNullOrWhiteSpace(configuredKey))
-            return StatusCode(503, CreateErrorResponse("DESKBUDDY_NOT_CONFIGURED", "서버에 DeskBuddy 장치 접속 키를 설정해주세요."));
-        if (string.IsNullOrEmpty(deviceKey) || !CryptographicOperations.FixedTimeEquals(
-            SHA256.HashData(Encoding.UTF8.GetBytes(configuredKey)), SHA256.HashData(Encoding.UTF8.GetBytes(deviceKey))))
-            return Unauthorized(CreateErrorResponse("DESKBUDDY_UNAUTHORIZED", "장치 접속 키가 올바르지 않습니다."));
+        if (CheckDeviceKey(deviceKey) is { } failure)
+            return failure;
         if (!HttpContext.WebSockets.IsWebSocketRequest)
             return BadRequest(CreateErrorResponse("DESKBUDDY_WEBSOCKET_REQUIRED", "WebSocket 클라이언트로 연결해주세요."));
         using var socket = await HttpContext.WebSockets.AcceptWebSocketAsync();
         await devices.RunAsync(socket, cancellationToken);
         return new EmptyResult();
+    }
+
+    private ActionResult? CheckDeviceKey(string? deviceKey)
+    {
+        var configuredKey = options.Value.DeviceApiKey;
+        if (string.IsNullOrWhiteSpace(configuredKey))
+            return StatusCode(503, CreateErrorResponse("DESKBUDDY_NOT_CONFIGURED", "서버에 DeskBuddy 장치 접속 키를 설정해주세요."));
+        if (string.IsNullOrEmpty(deviceKey) || !CryptographicOperations.FixedTimeEquals(
+                SHA256.HashData(Encoding.UTF8.GetBytes(configuredKey)), SHA256.HashData(Encoding.UTF8.GetBytes(deviceKey))))
+            return Unauthorized(CreateErrorResponse("DESKBUDDY_UNAUTHORIZED", "장치 접속 키가 올바르지 않습니다."));
+        return null;
     }
 }
