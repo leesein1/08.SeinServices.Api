@@ -54,6 +54,13 @@ builder.Services.AddRateLimiter(options =>
 builder.Services.AddSignalR();
 builder.Services.AddCors(options =>
 {
+    options.AddPolicy("MacroDeckWeb", policy =>
+    {
+        var origins = builder.Configuration.GetSection("MacroDeck:WebOrigins").Get<string[]>() ?? [];
+        if (origins.Length > 0)
+            policy.WithOrigins(origins);
+        policy.AllowAnyHeader().AllowAnyMethod();
+    });
     options.AddPolicy("FaultMonCors", policy =>
     {
         var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
