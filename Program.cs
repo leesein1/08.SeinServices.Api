@@ -54,6 +54,13 @@ builder.Services.AddRateLimiter(options =>
 builder.Services.AddSignalR();
 builder.Services.AddCors(options =>
 {
+    options.AddPolicy("MacroDeckWeb", policy =>
+    {
+        var origins = builder.Configuration.GetSection("MacroDeck:WebOrigins").Get<string[]>() ?? [];
+        if (origins.Length > 0)
+            policy.WithOrigins(origins);
+        policy.AllowAnyHeader().AllowAnyMethod();
+    });
     options.AddPolicy("FaultMonCors", policy =>
     {
         var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>();
@@ -140,21 +147,6 @@ builder.Services.AddSwaggerGen(options =>
 });
 
 var app = builder.Build();
-
-var accessLog = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("HttpAccess");
-app.Use(async (context, next) =>
-{
-    var method = context.Request.Method;
-    var path = context.Request.PathBase.Add(context.Request.Path).ToUriComponent();
-    context.Response.OnCompleted(() =>
-    {
-        accessLog.LogInformation("HTTP_ACCESS {Method} {Path} {StatusCode}",
-            method, path, context.Response.StatusCode);
-        return Task.CompletedTask;
-    });
-
-    await next(context);
-});
 
 app.UseSwagger();
 app.UseSwaggerUI(options =>
