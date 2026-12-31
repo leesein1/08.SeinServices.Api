@@ -19,10 +19,30 @@ constexpr uint8_t TEXT_TOP = 51;          // 위 0~50행은 눈, 아래 51~63행
 constexpr uint8_t TEXT_HEIGHT = 13;       // 조합형 한글의 높이. 화면 아래 약 20%를 차지한다.
 constexpr uint16_t MAX_GLYPHS = 600;      // 서버의 답변 최대 길이에 맞춘 글자 수 제한.
 constexpr size_t MAX_REPLY_BYTES = 2400;  // UTF-8 원문 길이 제한. 잘못된/과도한 데이터 차단용.
-constexpr uint32_t SCROLL_STEP_MS = 65;   // 65ms마다 왼쪽으로 1픽셀. 큰 값일수록 느리다.
+constexpr uint32_t SCROLL_STEP_MS = 55;   // 55ms마다 왼쪽으로 1픽셀. 큰 값일수록 느리다.
 constexpr uint32_t START_HOLD_MS = 1200;  // 새 답변의 첫 부분을 잠깐 멈춰 보여주는 시간.
-constexpr uint8_t REPEAT_COUNT = 2;       // 답변을 끝까지 스크롤할 횟수.
+constexpr uint8_t REPEAT_COUNT = 1;       // 답변을 끝까지 스크롤할 횟수. ( 현재는 1번으로 한다. )
 constexpr uint32_t WAITING_INTERVAL_MS = 1200; // 점 하나당 1.2초, .→..→... 한 바퀴는 3.6초.
+
+// ── 진동센서(DO → GPIO 27) 설정 ──
+constexpr uint8_t VIBRATION_PIN = 27;          // P27에 연결한 센서의 디지털 출력 핀.
+constexpr uint32_t VIBRATION_QUIET_MS = 500;   // 신호가 0.5초 잠잠해야 다음 건드림으로 인정한다.
+constexpr uint32_t VIBRATION_CHAIN_MS = 2000;  // 카운트가 올라간 시점부터 2초 안에 다음 건드림이 없으면 초기화한다.
+constexpr uint32_t REACTION_DURATION_MS = 4000; // 반응 문구와 표정은 마지막 건드림부터 4초 유지한다.
+
+// 인터럽트에서는 신호 변화 횟수만 센다. OLED/문자열/통신 처리는 loop에서 수행한다.
+// 센서의 HIGH/LOW 극성이 달라도 CHANGE로 감지하며, 한 번의 떨림에서 생기는 여러 펄스는 합친다.
+volatile uint32_t vibrationEdges = 0;
+uint32_t observedVibrationEdges = 0; // loop가 마지막으로 확인한 신호 변화 횟수.
+uint32_t lastVibrationEdgeAt = 0;   // 가장 최근 신호 변화 시각. 펄스 묶음의 종료 판단용.
+uint32_t lastTouchAt = 0;           // 반응 단계/표정 유지 시간을 계산하는 마지막 건드림 시각.
+uint8_t touchCount = 0;             // 연속 건드림 횟수. 1=놀람, 2=궁금, 3=기쁨, 4=시무룩, 5 이상=화남.
+bool vibrationBurst = false;       // 이미 처리한 떨림이 아직 이어지고 있는지 여부.
+const char *reactionText = nullptr; // 대기 문구 대신 잠시 표시할 정적 문자열. 추가 힙 할당 없음.
+
+void ARDUINO_ISR_ATTR onVibration() {
+  ++vibrationEdges;
+}
 
 DeskBuddyEyes face(oled, TEXT_TOP); // 같은 버퍼의 위쪽에만 눈 애니메이션을 그린다.
 
@@ -107,6 +127,7 @@ void receiveEvent(WStype_t type, uint8_t *payload, size_t length) {
     const char *text = event["reply"] | "";
     const size_t bytes = strlen(text);
     if (bytes && bytes <= MAX_REPLY_BYTES) {
+      reactionText = nullptr; // 새 서버 답변은 진동 반응보다 우선한다.
       startReply(text);
       face.setEmotion(event["emotion"] | "neutral"); // 서버의 감정에 맞춰 눈 모양을 바꾼다.
     }
@@ -140,7 +161,7 @@ void drawTextStrip() {
     }
   } else {
     const char *waitingTexts[] = {"대기중.", "대기중..", "대기중..."};
-    const char *waiting = waitingTexts[waitingDots - 1];
+    const char *waiting = reactionText ? reactionText : waitingTexts[waitingDots - 1];
     int16_t x = 0;
     while (*waiting) {
       const uint32_t code = nextCodePoint(waiting);
@@ -199,11 +220,58 @@ void advanceTicker(uint32_t now) {
       glyphCount = textWidth = 0;
       waitingDots = 1;
       lastWaitingAt = now;
-      face.setEmotion("neutral"); // 두 번 읽은 뒤 기본 얼굴로 돌아간다. 대기 중에도 깜빡임/시선 이동은 계속된다.
+      face.setEmotion("neutral"); // 설정된 횟수만큼 읽은 뒤 기본 얼굴로 돌아간다.
       Serial.println("Ticker finished; waiting.");
     } else { scrollX = 128; firstVisible = 0; }
   }
   needsRedraw = true;
+}
+
+// 한 번 건드려 생긴 펄스 묶음을 한 반응으로 처리한다. 계속 흔드는 동안에는 횟수가 폭증하지 않는다.
+// 답변을 읽는 중에는 센서 신호만 소비하고 자막/서버 표정을 유지한다.
+void updateVibration(uint32_t now) {
+  // 카운트가 증가할 때마다 lastTouchAt이 갱신되므로 2초 타이머도 다시 시작한다.
+  if (touchCount && now - lastTouchAt >= VIBRATION_CHAIN_MS) touchCount = 0;
+  const uint32_t edges = vibrationEdges; // 32비트 정렬 값 읽기. ISR 카운터에는 loop에서 쓰지 않는다.
+  if (edges != observedVibrationEdges) {
+    observedVibrationEdges = edges;
+    lastVibrationEdgeAt = now;
+    if (!vibrationBurst) {
+      vibrationBurst = true;
+      if (!playing) {
+        if (!touchCount || now - lastTouchAt >= VIBRATION_CHAIN_MS) touchCount = 0;
+        if (touchCount < 5) ++touchCount;
+        lastTouchAt = now;
+        if (touchCount == 1) {
+          reactionText = "앗! 깜짝이야!";
+          face.setEmotion("surprised");
+        } else if (touchCount == 2) {
+          reactionText = "응? 왜 불렀어?";
+          face.setEmotion("neutral");
+        } else if (touchCount == 3) {
+          reactionText = "헤헤, 같이 놀자고?";
+          face.setEmotion("happy");
+        } else if (touchCount == 4) {
+          reactionText = "으으... 살살 해줘!";
+          face.setEmotion("sad");
+        } else {
+          reactionText = "그만! 어지럽잖아!";
+          face.setEmotion("angry");
+        }
+        needsRedraw = true;
+        Serial.printf("Vibration reaction: level %u\n", touchCount);
+      }
+    }
+  } else if (vibrationBurst && now - lastVibrationEdgeAt >= VIBRATION_QUIET_MS) {
+    vibrationBurst = false;
+  }
+  if (reactionText && now - lastTouchAt >= REACTION_DURATION_MS) {
+    reactionText = nullptr;
+    waitingDots = 1;
+    lastWaitingAt = now;
+    face.setEmotion("neutral");
+    needsRedraw = true;
+  }
 }
 
 // 전원 투입/리셋 때 한 번 실행한다. OLED→눈→Wi-Fi→시각→WSS 순서로 준비한다.
@@ -224,6 +292,8 @@ void setup() {
   oled.clearBuffer();
   oled.sendBuffer();
   face.begin();
+  pinMode(VIBRATION_PIN, INPUT);
+  attachInterrupt(digitalPinToInterrupt(VIBRATION_PIN), onVibration, CHANGE);
   drawTextStrip();
   flushChangedTiles();
   WiFi.persistent(false);
@@ -261,6 +331,7 @@ void loop() {
     }
   }
   if (wifiConnected && socketStarted) socketClient.loop();
+  updateVibration(millis());
   if (face.update(millis(), playing)) frameDirty = true; // 답변 중에는 대기용 표정 변화가 끼어들지 않는다.
   advanceTicker(millis());
   const uint32_t waitingNow = millis();
